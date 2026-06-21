@@ -120,56 +120,106 @@ def _simple_yaml_parse(yaml_str: str) -> dict:
     Minimal YAML parser for simple key: value and nested structures.
     Handles the subset used in SKILL.md frontmatter without requiring PyYAML.
     """
-    result: dict = {}
-    current_key: str | None = None
-    current_list: list | None = None
-    indent_stack: list[tuple[int, dict]] = []
-    current_dict = result
-
+    lines = []
     for raw_line in yaml_str.splitlines():
         line = raw_line.rstrip()
         if not line or line.strip().startswith("#"):
             continue
+        lines.append((len(line) - len(line.lstrip()), line.strip()))
 
-        indent = len(line) - len(line.lstrip())
-        stripped = line.strip()
+    def parse_mapping(index: int, indent: int) -> tuple[dict, int]:
+        result: dict = {}
+        while index < len(lines):
+            line_indent, stripped = lines[index]
+            if line_indent < indent:
+                break
+            if line_indent > indent:
+                index += 1
+                continue
+            if stripped.startswith("- ") or ":" not in stripped:
+                break
 
-        # List item
-        if stripped.startswith("- "):
-            value = stripped[2:].strip().strip("\"'")
-            if current_list is not None:
-                current_list.append(value)
-            continue
-
-        # Key: value pair
-        if ":" in stripped:
-            key, _, val = stripped.partition(":")
+            key, _, raw_val = stripped.partition(":")
             key = key.strip().strip("\"'")
-            val = val.strip().strip("\"'")
+            raw_val = raw_val.strip()
+            index += 1
 
-            if val:
-                current_dict[key] = _coerce(val)
-                current_list = None
-                current_key = key
+            if raw_val:
+                result[key] = _coerce(raw_val)
+                continue
+
+            if index >= len(lines) or lines[index][0] <= line_indent:
+                result[key] = {}
+                continue
+
+            next_indent, next_stripped = lines[index]
+            if next_stripped.startswith("- "):
+                result[key], index = parse_list(index, next_indent)
             else:
-                # Nested dict or list to follow
-                current_list = []
-                current_dict[key] = current_list
-                current_key = key
+                result[key], index = parse_mapping(index, next_indent)
 
-    return result
+        return result, index
+
+    def parse_list(index: int, indent: int) -> tuple[list, int]:
+        result: list = []
+        while index < len(lines):
+            line_indent, stripped = lines[index]
+            if line_indent < indent or not stripped.startswith("- "):
+                break
+            if line_indent > indent:
+                index += 1
+                continue
+
+            raw_item = stripped[2:].strip()
+            index += 1
+            item = _coerce(raw_item) if raw_item else {}
+
+            if isinstance(item, str) and _looks_like_key_value(item):
+                key, _, raw_val = item.partition(":")
+                item = {key.strip().strip("\"'"): _coerce(raw_val.strip())}
+
+            if index < len(lines) and lines[index][0] > line_indent:
+                nested, index = parse_mapping(index, lines[index][0])
+                if isinstance(item, dict):
+                    item.update(nested)
+                elif nested:
+                    item = nested
+
+            result.append(item)
+
+        return result, index
+
+    parsed, _ = parse_mapping(0, lines[0][0] if lines else 0)
+    return parsed
+
+
+def _looks_like_key_value(value: str) -> bool:
+    return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*:", value))
 
 
 def _coerce(val: str):
+    if not val:
+        return ""
+    if val[0] in "[{":
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            pass
+    if val[0] in "\"'" and val[-1:] == val[0]:
+        return val[1:-1]
     if val.lower() in ("true", "yes"):
         return True
     if val.lower() in ("false", "no"):
         return False
+    if val.lower() in ("null", "none"):
+        return None
     try:
         return int(val)
     except ValueError:
         pass
-    return val
+    if val[0] == "[" and val[-1:] == "]":
+        return [item.strip().strip("\"'") for item in val[1:-1].split(",") if item.strip()]
+    return val.strip("\"'")
 
 
 def get_nested(d: dict, *keys, default=None):
@@ -179,6 +229,16 @@ def get_nested(d: dict, *keys, default=None):
             return default
         d = d.get(key, {})
     return d if d != {} else default
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    return [value]
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +351,24 @@ def check_requirements(frontmatter: dict) -> list[Result]:
     )
     requires = claw_meta.get("requires") if isinstance(claw_meta, dict) else {}
 
-    if not requires:
+    env_vars = _as_list(requires.get("env")) if isinstance(requires, dict) else []
+    optional_env_vars: list[str] = []
+
+    env_var_metadata = claw_meta.get("envVars", []) if isinstance(claw_meta, dict) else []
+    if isinstance(env_var_metadata, list):
+        for item in env_var_metadata:
+            if isinstance(item, dict):
+                name = item.get("name")
+                if not name:
+                    continue
+                if item.get("required", True):
+                    env_vars.append(str(name))
+                else:
+                    optional_env_vars.append(str(name))
+            elif item:
+                env_vars.append(str(item))
+
+    if not requires and not env_vars and not optional_env_vars:
         results.append(Result(
             Status.INFO, "Requirements",
             "No 'requires' block found — skill will load on any platform without gating.",
@@ -299,7 +376,6 @@ def check_requirements(frontmatter: dict) -> list[Result]:
         return results
 
     # Env vars
-    env_vars = requires.get("env", []) if isinstance(requires, dict) else []
     if env_vars:
         for var in env_vars:
             val = os.environ.get(str(var))
@@ -316,8 +392,23 @@ def check_requirements(frontmatter: dict) -> list[Result]:
                     fix=f"Run: export {var}=your_value  (or add to ~/.zshrc / ~/.bashrc)",
                 ))
 
+    if optional_env_vars:
+        for var in optional_env_vars:
+            val = os.environ.get(str(var))
+            if val:
+                results.append(Result(
+                    Status.PASS, "Requirements",
+                    f"Optional env var '{var}' is SET on this machine.",
+                ))
+            else:
+                results.append(Result(
+                    Status.INFO, "Requirements",
+                    f"Optional env var '{var}' is NOT set on this machine.",
+                    detail="The skill declares this variable as optional metadata.",
+                ))
+
     # Required binaries
-    bins = requires.get("bins", []) if isinstance(requires, dict) else []
+    bins = _as_list(requires.get("bins")) if isinstance(requires, dict) else []
     if bins:
         for binary in bins:
             found = shutil.which(str(binary))
@@ -334,7 +425,7 @@ def check_requirements(frontmatter: dict) -> list[Result]:
                 ))
 
     # Optional binaries (anyBins — at least one must exist)
-    any_bins = requires.get("anyBins", []) if isinstance(requires, dict) else []
+    any_bins = _as_list(requires.get("anyBins")) if isinstance(requires, dict) else []
     if any_bins:
         found_any = [b for b in any_bins if shutil.which(str(b))]
         if found_any:
